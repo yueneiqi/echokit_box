@@ -16,8 +16,9 @@ unsafe fn afe_init() -> (
     let afe_config = esp_sr::afe_config_init(
         "M\0".as_ptr() as _,
         models,
-        esp_sr::afe_type_t_AFE_TYPE_VC,
-        esp_sr::afe_mode_t_AFE_MODE_HIGH_PERF,
+        // Use Speech Recognition AFE with lower cost, per esp-skainet example
+        esp_sr::afe_type_t_AFE_TYPE_SR,
+        esp_sr::afe_mode_t_AFE_MODE_LOW_COST,
     );
     let afe_config = afe_config.as_mut().unwrap();
     afe_config.pcm_config.total_ch_num = 1;
@@ -57,6 +58,9 @@ unsafe impl Sync for AFE {}
 struct AFEResult {
     data: Vec<u8>,
     speech: bool,
+    wake_detected: bool,
+    wake_word_index: i32,
+    wakenet_model_index: i32,
 }
 
 impl AFE {
@@ -119,7 +123,10 @@ impl AFE {
             };
 
             let speech = vad_state == esp_sr::vad_state_t_VAD_SPEECH;
-            Ok(AFEResult { data, speech })
+            let wake_detected = result.wakeup_state == esp_sr::wakenet_state_t_WAKENET_DETECTED;
+            let wake_word_index = result.wake_word_index as i32;
+            let wakenet_model_index = result.wakenet_model_index as i32;
+            Ok(AFEResult { data, speech, wake_detected, wake_word_index, wakenet_model_index })
         }
     }
 }
@@ -198,8 +205,8 @@ async fn i2s_player_(
     let mut tx_driver = I2sDriver::new_std_tx(i2s1, &i2s_config, bclk, dout, mclk, lrclk).unwrap();
     tx_driver.tx_enable()?;
 
-    // 10ms
-    let mut buf = [0u8; 2 * 160];
+    // Use AFE-declared feed chunk size (samples) -> bytes = samples * 2 (mono, 16-bit)
+    let mut buf = vec![0u8; 2 * afe_handle.feed_chunksize];
     let mut speaking = false;
 
     let mut hello_audio = WAKE_WAV.to_vec();
@@ -218,7 +225,7 @@ async fn i2s_player_(
                 _ = async {} => {
                     for _ in 0..10{
                         let n = rx_driver.read(&mut buf, 100 / PORT_TICK_PERIOD_MS)?;
-                        afe_handle.feed(&buf[..n]);
+                        if n > 0 { afe_handle.feed(&buf[..n]); }
                     }
                     None
                 }
@@ -329,7 +336,8 @@ async fn i2s_player(
     driver.tx_enable()?;
     driver.rx_enable()?;
 
-    let mut buf = [0u8; 2 * 160];
+    // Use AFE-declared feed chunk size (samples) -> bytes = samples * 2 (mono, 16-bit)
+    let mut buf = vec![0u8; 2 * afe_handle.feed_chunksize];
     let mut speaking = false;
 
     let mut hello_audio = WAKE_WAV.to_vec();
@@ -410,6 +418,21 @@ async fn i2s_player(
 
 fn afe_worker(afe_handle: Arc<AFE>, tx: MicTx) -> anyhow::Result<()> {
     let mut speech = false;
+    let mut last_wake: Option<std::time::Instant> = None;
+
+    // Optionally adjust WakeNet thresholds via AFE (example sets to 0.6 then resets)
+    unsafe {
+        let h = afe_handle.handle.as_ref().unwrap();
+        if let (Some(set_thr), Some(reset_thr)) = (h.set_wakenet_threshold, h.reset_wakenet_threshold) {
+            // Apply moderate threshold and then reset to defaults to validate API presence
+            // Keeping defaults for runtime, only demonstrating integration.
+            let _ = set_thr(afe_handle.data, 1, 0.6);
+            let _ = set_thr(afe_handle.data, 2, 0.6);
+            let _ = reset_thr(afe_handle.data, 1);
+            let _ = reset_thr(afe_handle.data, 2);
+        }
+    }
+
     loop {
         let result = afe_handle.fetch();
         if let Err(_e) = &result {
@@ -418,6 +441,21 @@ fn afe_worker(afe_handle: Arc<AFE>, tx: MicTx) -> anyhow::Result<()> {
         let result = result.unwrap();
         if result.data.is_empty() {
             continue;
+        }
+
+        // Use AFE-integrated WakeNet detection signal directly
+        if result.wake_detected {
+            log::info!(
+                "Wake word detected via AFE (model {}, word {})",
+                result.wakenet_model_index, result.wake_word_index
+            );
+            if let Err(e) = tx.blocking_send(crate::app::Event::WakeWordEvent(
+                crate::wake_word::WakeWordEvent::WakeDetected,
+            )) {
+                log::error!("Failed to send wake word event: {}", e);
+                return Err(anyhow::anyhow!("Failed to send wake word event"));
+            }
+            last_wake = Some(std::time::Instant::now());
         }
 
         if result.speech {
@@ -433,6 +471,18 @@ fn afe_worker(afe_handle: Arc<AFE>, tx: MicTx) -> anyhow::Result<()> {
             tx.blocking_send(crate::app::Event::MicAudioEnd)
                 .map_err(|_| anyhow::anyhow!("Failed to send data"))?;
             speech = false;
+        }
+
+        // Emit a periodic listen timeout event to allow app to exit Listening state if needed
+        if let Some(t0) = last_wake {
+            if t0.elapsed().as_secs() >= crate::wake_word::LISTEN_TIMEOUT_SECS {
+                if let Err(e) = tx.blocking_send(crate::app::Event::WakeWordEvent(
+                    crate::wake_word::WakeWordEvent::Timeout,
+                )) {
+                    log::warn!("Failed to send timeout event: {}", e);
+                }
+                last_wake = None;
+            }
         }
     }
 }

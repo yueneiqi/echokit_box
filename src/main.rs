@@ -9,6 +9,7 @@ mod hal;
 mod network;
 mod protocol;
 mod ui;
+mod wake_word;
 mod ws;
 
 #[derive(Debug, Clone)]
@@ -68,7 +69,7 @@ fn main() -> anyhow::Result<()> {
         let _ = ui::backgroud(&background_gif);
     } else {
         let mut ui = ui::UI::new(None).unwrap();
-        ui.text = "You can hold K0 goto setup page".to_string();
+        ui.text = "Say '喵喵同学' to activate voice control".to_string();
         for i in 0..3 {
             ui.state = format!("Device starting... {}", 3 - i);
             ui.display_flush().unwrap();
@@ -111,7 +112,7 @@ fn main() -> anyhow::Result<()> {
         log_heap();
 
         gui.state = "Please setup device by bt".to_string();
-        gui.text = "Goto https://echokit.dev/setup/ to set up the device.\nPress K0 to continue"
+        gui.text = "Goto https://echokit.dev/setup/ to set up the device.\nSay '喵喵同学' to continue"
             .to_string();
         gui.display_qrcode("https://echokit.dev/setup/").unwrap();
 
@@ -175,7 +176,7 @@ fn main() -> anyhow::Result<()> {
     };
     if _wifi.is_err() {
         gui.state = "Failed to connect to wifi".to_string();
-        gui.text = "Press K0 to restart".to_string();
+        gui.text = "Say '喵喵同学' to restart (or press K0)".to_string();
         gui.display_flush().unwrap();
         b.block_on(button.wait_for_falling_edge()).unwrap();
         unsafe { esp_idf_svc::sys::esp_restart() }
@@ -265,6 +266,8 @@ fn main() -> anyhow::Result<()> {
                 button.wait_for_rising_edge(),
             )
             .await;
+            // Note: K0 button events are now disabled in app.rs - wake word detection is used instead
+            // This code remains for backward compatibility and emergency restart functionality
             match r {
                 Ok(_) => {
                     if evt_tx

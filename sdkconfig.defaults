@@ -48,3 +48,15 @@ CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=7000
 
 #CONFIG_BT_NIMBLE_NVS_PERSIST=y
+
+# Note: we flash the custom partition table with espflash (see README),
+# so we do not force the CMake build to look for it during build.
+# CONFIG_PARTITION_TABLE_CUSTOM=y
+# CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Ensure models are read from flash (the default) rather than SD card
+CONFIG_MODEL_IN_FLASH=y
+
+# Include the WakeNet model we request at runtime
+# This makes the build generate srmodels.bin containing this model.
+CONFIG_SR_WN_WN9_MIAOMIAOTONGXUE_TTS=y

@@ -4,6 +4,7 @@ use tokio_websockets::Message;
 use crate::{
     audio::{self, AudioData},
     protocol::ServerEvent,
+    wake_word::{WakeWordEvent},
     ws::Server,
 };
 
@@ -13,6 +14,7 @@ pub enum Event {
     ServerEvent(ServerEvent),
     MicAudioChunk(Vec<u8>),
     MicAudioEnd,
+    WakeWordEvent(WakeWordEvent),
 }
 
 #[allow(dead_code)]
@@ -45,6 +47,9 @@ async fn select_evt(evt_rx: &mut mpsc::Receiver<Event>, server: &mut Server) -> 
                 },
                 Event::ServerEvent(_)=>{
                     log::info!("Received ServerEvent: {:?}", evt);
+                },
+                Event::WakeWordEvent(_)=>{
+                    log::info!("Received WakeWordEvent: {:?}", evt);
                 },
             }
             Some(evt)
@@ -118,7 +123,7 @@ pub async fn main_work<'d>(
     mut evt_rx: mpsc::Receiver<Event>,
     backgroud_buffer: Option<&'d [u8]>,
 ) -> anyhow::Result<()> {
-    #[derive(PartialEq, Eq)]
+    #[derive(PartialEq, Eq, Debug)]
     enum State {
         Listening,
         Recording,
@@ -146,16 +151,20 @@ pub async fn main_work<'d>(
 
     while let Some(evt) = select_evt(&mut evt_rx, &mut server).await {
         match evt {
+            // K0 button events are now DISABLED - wake word detection replaces button functionality
             Event::Event(Event::GAIA | Event::K0) => {
-                log::info!("Received event: gaia");
-                // gui.state = "gaia".to_string();
-                // gui.display_flush().unwrap();
-
-                if state == State::Listening {
-                    state = State::Idle;
-                    gui.state = "Idle".to_string();
-                    gui.display_flush().unwrap();
-                } else {
+                log::warn!("K0 button press ignored - using wake word detection instead");
+                // No state changes - K0 button is disabled
+            }
+            Event::Event(Event::K0_) => {
+                log::warn!("K0 button hold ignored - using wake word detection instead");
+                // No state changes - K0 button is disabled
+            }
+            // Wake word event handling replaces K0 button functionality
+            Event::WakeWordEvent(WakeWordEvent::WakeDetected) => {
+                log::info!("Wake word detected - transitioning from Idle to Listening");
+                
+                if state == State::Idle {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     player_tx
                         .send(AudioData::Hello(tx))
@@ -167,17 +176,19 @@ pub async fn main_work<'d>(
                     state = State::Listening;
                     gui.state = "Listening...".to_string();
                     gui.display_flush().unwrap();
+                } else {
+                    log::warn!("Wake word detected while not in Idle state: {:?}", state);
                 }
             }
-            Event::Event(Event::K0_) => {
-                if state == State::Idle || state == State::Listening {
-                    log::info!("Received event: K0_");
-                    state = State::Recording;
-                    gui.state = "Recording...".to_string();
-                    gui.text = String::new();
+            Event::WakeWordEvent(WakeWordEvent::StopDetected | WakeWordEvent::Timeout) => {
+                log::info!("Stop word detected or timeout - returning to Idle");
+                
+                if state == State::Listening {
+                    state = State::Idle;
+                    gui.state = "Idle".to_string();
                     gui.display_flush().unwrap();
                 } else {
-                    log::warn!("Received K0_ while not idle");
+                    log::info!("Stop/timeout event received while not in Listening state: {:?}", state);
                 }
             }
             Event::Event(Event::RESET | Event::K2) => {}
@@ -320,7 +331,12 @@ pub async fn main_work<'d>(
                     gui.state = "Error on hello end".to_string();
                     gui.display_flush().unwrap();
                 } else {
-                    gui.state = "Hello set".to_string();
+                    // After successfully setting the hello sound, return UI to Idle
+                    // to avoid getting stuck on a transient "Hello set" state.
+                    if state == State::Idle {
+                        gui.state = "Idle".to_string();
+                    }
+                    // If not Idle (e.g., Listening/Speaking), keep current state text.
                     gui.display_flush().unwrap();
                 }
             }
